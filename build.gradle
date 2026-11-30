@@ -19,6 +19,8 @@ def runeLiteVersion = 'latest.release'
 dependencies {
     // Plugin main sources via composite build (shortest-path is included in settings.gradle)
     testImplementation 'shortestpath:shortest-path'
+    testImplementation project(':routing')
+    testImplementation project(':scenarios')
 
     // RuneLite — needed directly because the plugin declares client as compileOnly
     testImplementation group: 'net.runelite', name: 'client', version: runeLiteVersion
@@ -28,7 +30,6 @@ dependencies {
     }
 
     testImplementation 'junit:junit:4.13.2'
-    testImplementation 'org.mockito:mockito-core:3.4.6'
     testImplementation 'com.google.code.gson:gson:2.10.1'
 
     testCompileOnly 'org.projectlombok:lombok:1.18.30'
@@ -61,15 +62,28 @@ test {
     }
 }
 
-// Pull in the plugin's test helpers that the dashboard/dump code depends on.
-// These files stay in shortest-path/src/test/java (no changes to the plugin build).
+// The plugin checkout the build uses (see settings.gradle)
 def shortestPathProjectDir = gradle.ext.shortestPathProjectDir
 
+// The sailing tools (src/sailing/java) need a plugin with the experimental sailing search, so they're only
+// compiled when the plugin checkout has it, e.g. with -PshortestPathDir=../shortest-path on a sailing branch
+ext.pluginHasSailing = new File(shortestPathProjectDir, 'src/main/java/shortestpath/pathfinder/sailing/SailingMoves.java').exists()
+if (pluginHasSailing) {
+    sourceSets.test.java.srcDir 'src/sailing/java'
+}
+
+// ConfigParityTest compares PluginSettings' defaults with the plugin's own test config, which stays
+// in shortest-path/src/test/java (no changes to the plugin build). The legacy search engine the
+// benchmarks use is compiled into the scenarios project, beside the runner. The routing-component
+// generator, its writer and the routing cuts are shared here too: the plugin keeps them in its test
+// sources, and an entry matches nothing in a plugin checkout that has not moved or added that file yet.
 compileTestJava.source fileTree(
     dir: new File(shortestPathProjectDir, 'src/test/java'),
     includes: [
-        'shortestpath/pathfinder/TestPathfinderConfig.java',
         'shortestpath/TestShortestPathConfig.java',
+        'shortestpath/pathfinder/astar/RoutingStaticBuilder.java',
+        'shortestpath/pathfinder/astar/RoutingCuts.java',
+        'shortestpath/pathfinder/astar/ComponentLayerWriter.java',
     ]
 )
 

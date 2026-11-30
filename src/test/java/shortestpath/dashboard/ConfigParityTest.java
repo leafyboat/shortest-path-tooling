@@ -1,9 +1,9 @@
 package shortestpath.dashboard;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
 import static org.junit.Assert.fail;
 
-import java.lang.reflect.InvocationTargetException;
 import java.lang.reflect.Method;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -16,23 +16,23 @@ import net.runelite.client.config.ConfigItem;
 import org.junit.Test;
 import shortestpath.ShortestPathConfig;
 import shortestpath.TestShortestPathConfig;
+import shortestpath.profiles.PluginSettings;
+import shortestpath.settings.ConfigKey;
+import shortestpath.settings.Settings;
 
 /**
  * Config-surface parity lint between {@link ShortestPathConfig} and the dashboard
- * twin {@link DashboardPathfinderConfig}.
+ * twin {@link PluginSettings}.
  *
- * <p>Four properties are asserted for every runtime-retained {@code @ConfigItem}
+ * <p>Three properties are asserted for every runtime-retained {@code @ConfigItem}
  * on the interface:
  * <ol>
- *   <li><b>Presence</b> — {@code DashboardPathfinderConfig} declares a method with
+ *   <li><b>Presence</b> — {@code PluginSettings} declares a method with
  *       the same name (a fall-through to the interface default is a failure —
  *       the twin exists so scenario config semantics never silently depend on
  *       upstream defaults).</li>
  *   <li><b>Setter</b> — the twin declares a {@code setXxx} setter following its
- *       {@code set} + capitalized-name convention so presets can mutate it.</li>
- *   <li><b>Dispatch</b> — {@code DashboardScenarioRunner.applyConfigOverrides}
- *       accepts the item's {@code keyName}, so {@code config_overrides} rows can
- *       stub it.</li>
+ *       {@code set} + capitalized-name convention so profiles and scenarios can set it.</li>
  *   <li><b>Default parity</b> — the value returned by a fresh twin equals the
  *       value returned by a fresh {@link TestShortestPathConfig}, unless the
  *       method is named in {@link #ALLOWLIST} with a justification.</li>
@@ -44,14 +44,13 @@ import shortestpath.TestShortestPathConfig;
  * members/setters are never enumerated or asserted.
  *
  * <p>The test is deterministic and read-only: it enumerates reflection metadata
- * and invokes dispatch on fresh twin instances only — no shared state, safe
+ * and reads fresh twin instances only — no shared state, safe
  * under Gradle parallel test execution.
  */
 public class ConfigParityTest {
 
     /**
-     * Methods deliberately NOT twinned: exempt from presence, setter, and
-     * dispatch checks (they still run through default parity — a method absent
+     * Methods deliberately NOT twinned: exempt from presence and setter checks (they still run through default parity — a method absent
      * from the twin invokes the same interface default on both sides, so the
      * comparison stays meaningful). Map value = one-line justification.
      */
@@ -68,6 +67,7 @@ public class ConfigParityTest {
         NO_TWIN_ALLOWLIST.put("colourText", "display colour; never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("colourTransports", "display colour; never read during pathfinding");
         // Display-only items — overlay/render toggles.
+        NO_TWIN_ALLOWLIST.put("drawClickPoints", "overlay toggle; never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("drawCollisionMap", "overlay toggle; never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("drawDebugPanel", "overlay toggle; never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("drawMap", "overlay toggle; never read during pathfinding");
@@ -79,6 +79,7 @@ public class ConfigParityTest {
         NO_TWIN_ALLOWLIST.put("highlightSpellbookSpells", "overlay highlight; never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("pathStyle", "render style; never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("showBankPickupInfo", "info display; never read during pathfinding");
+        NO_TWIN_ALLOWLIST.put("showSidebarPanel", "toolbar-visibility toggle; plugin-side, never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("showTeleportPulse", "render toggle; never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("showTileCounter", "info display; never read during pathfinding");
         NO_TWIN_ALLOWLIST.put("showTransportInfo", "info display; never read during pathfinding");
@@ -95,10 +96,12 @@ public class ConfigParityTest {
         NO_TWIN_ALLOWLIST.put("postTransports", "plugin-message broadcast toggle; never read during pathfinding");
         // Derived sets — their interface defaults delegate to the twinned
         // booleans (useTeleportationPortalsPoh / usePohMountedItems), so the
-        // full-on/full-off surface is already stub-able; partial sets are
-        // inexpressible in the config_overrides grammar.
-        NO_TWIN_ALLOWLIST.put("pohNexusPortals", "interface default derives the set from twinned useTeleportationPortalsPoh; partial sets inexpressible in config_overrides");
-        NO_TWIN_ALLOWLIST.put("pohMountedItems", "interface default derives the set from twinned usePohMountedItems; partial sets inexpressible in config_overrides");
+        // full-on/full-off surface scenarios actually need is already
+        // stub-able through the twinned boolean; a partial set override has
+        // no harness consumer worth a dedicated twin setter.
+        NO_TWIN_ALLOWLIST.put("pohNexusPortals", "interface default derives the set from twinned useTeleportationPortalsPoh; a partial set override has no harness consumer");
+        NO_TWIN_ALLOWLIST.put("pohMountedItems", "interface default derives the set from twinned usePohMountedItems; a partial set override has no harness consumer");
+        NO_TWIN_ALLOWLIST.put("balloonLogBasketRoutes", "interface default derives the set from twinned unlockBalloonLogBasket; a partial set override has no harness consumer");
     }
 
     /**
@@ -146,20 +149,27 @@ public class ConfigParityTest {
         return "set" + Character.toUpperCase(methodName.charAt(0)) + methodName.substring(1);
     }
 
-    private static String stubValue(Class<?> type) {
-        if (type == boolean.class || type == Boolean.class) {
-            return "true";
+    @Test
+    public void hiddenSettingsReachThePlugin() throws Exception {
+        for (Method getter : PluginSettings.class.getDeclaredMethods()) {
+            if (getter.getParameterCount() != 0 || getter.getReturnType() == void.class) {
+                continue;
+            }
+            String key = getter.getName().equals("unreachableTargetDistance")
+                ? "unreachableTargetDistanceThreshold" : getter.getName();
+            ConfigKey row = ConfigKey.forKey(key);
+            if (row == null) {
+                continue;
+            }
+            PluginSettings twin = new PluginSettings();
+            assertEquals(key, getter.invoke(twin), Settings.wrap(twin).configured(key));
+            Object sample = sampleValue(getter, getter.invoke(twin), getter.invoke(twin));
+            if (sample != null) {
+                PluginSettings.class.getDeclaredMethod(setterName(getter.getName()), getter.getReturnType())
+                    .invoke(twin, sample);
+                assertEquals(key, sample, Settings.wrap(twin).configured(key));
+            }
         }
-        if (type == int.class || type == Integer.class) {
-            return "1";
-        }
-        if (type == String.class) {
-            return "x";
-        }
-        if (type.isEnum()) {
-            return ((Enum<?>) type.getEnumConstants()[0]).name();
-        }
-        return null;
     }
 
     @Test
@@ -170,7 +180,7 @@ public class ConfigParityTest {
                 continue;
             }
             try {
-                DashboardPathfinderConfig.class.getDeclaredMethod(m.getName());
+                PluginSettings.class.getDeclaredMethod(m.getName());
             } catch (NoSuchMethodException e) {
                 missing.add(m.getName() + " (keyName=" + keyName(m) + ")");
             }
@@ -178,7 +188,7 @@ public class ConfigParityTest {
         // Forward-compat report: twin members with no @ConfigItem counterpart
         // are non-fatal — printed for visibility only.
         List<String> orphan = new ArrayList<>();
-        for (Method m : DashboardPathfinderConfig.class.getDeclaredMethods()) {
+        for (Method m : PluginSettings.class.getDeclaredMethods()) {
             if (m.getParameterCount() == 0 && m.getReturnType() != void.class
                 && !m.getName().startsWith("set") && !m.getName().startsWith("is")) {
                 try {
@@ -197,7 +207,7 @@ public class ConfigParityTest {
             System.out.println("ConfigParityTest forward-compat twin members"
                 + " (no @ConfigItem counterpart, non-fatal): " + orphan);
         }
-        assertTrue("@ConfigItem methods missing a DashboardPathfinderConfig override: "
+        assertTrue("@ConfigItem methods missing a PluginSettings override: "
             + missing, missing.isEmpty());
     }
 
@@ -210,7 +220,7 @@ public class ConfigParityTest {
             }
             String setter = setterName(m.getName());
             try {
-                DashboardPathfinderConfig.class.getDeclaredMethod(setter, m.getReturnType());
+                PluginSettings.class.getDeclaredMethod(setter, m.getReturnType());
             } catch (NoSuchMethodException e) {
                 missing.add(setter + "(" + m.getReturnType().getSimpleName() + ")");
             }
@@ -220,41 +230,8 @@ public class ConfigParityTest {
     }
 
     @Test
-    public void everyConfigItemIsDispatchable() throws Exception {
-        Method apply = DashboardScenarioRunner.class.getDeclaredMethod(
-            "applyConfigOverrides", Map.class, DashboardPathfinderConfig.class);
-        apply.setAccessible(true);
-        List<String> missing = new ArrayList<>();
-        for (Method m : configItems()) {
-            if (NO_TWIN_ALLOWLIST.containsKey(m.getName())) {
-                continue;
-            }
-            String stub = stubValue(m.getReturnType());
-            if (stub == null) {
-                missing.add(keyName(m) + " (no stub rule for "
-                    + m.getReturnType().getSimpleName() + ")");
-                continue;
-            }
-            Map<String, String> overrides = Collections.singletonMap(keyName(m), stub);
-            try {
-                apply.invoke(null, overrides, new DashboardPathfinderConfig());
-            } catch (InvocationTargetException e) {
-                Throwable cause = e.getCause();
-                if (cause instanceof IllegalArgumentException
-                    || cause instanceof IllegalStateException) {
-                    missing.add(keyName(m) + " (" + cause.getMessage() + ")");
-                } else {
-                    throw e;
-                }
-            }
-        }
-        assertTrue("@ConfigItem keyNames rejected by applyConfigOverrides: " + missing,
-            missing.isEmpty());
-    }
-
-    @Test
     public void twinDefaultsMatchTestConfig() throws Exception {
-        DashboardPathfinderConfig twin = new DashboardPathfinderConfig();
+        PluginSettings twin = new PluginSettings();
         TestShortestPathConfig reference = new TestShortestPathConfig();
         List<String> divergent = new ArrayList<>();
         for (Method m : configItems()) {
@@ -271,5 +248,109 @@ public class ConfigParityTest {
         assertTrue("Config defaults divergent between the dashboard twin and"
             + " TestShortestPathConfig (declare deliberate differences in ALLOWLIST): "
             + divergent, divergent.isEmpty());
+    }
+
+    /**
+     * Wire-vs-twin parity: for every twinned config item whose payload is
+     * live, a {@link Settings#applyOverrides} payload keyed by
+     * {@code @ConfigItem.keyName} must move {@link Settings#get} to the same
+     * value the twin's {@code setXxx} setter produces — the surviving
+     * unification contract between the plugin-message override seam and the
+     * scenario-harness seam.
+     */
+    @Test
+    public void wireOverridesMatchTwinSetters() throws Exception {
+        List<String> failures = new ArrayList<>();
+        for (Method m : configItems()) {
+            if (NO_TWIN_ALLOWLIST.containsKey(m.getName())) {
+                continue;
+            }
+            Object wireBase = m.invoke(new TestShortestPathConfig());
+            PluginSettings twin = new PluginSettings();
+            Object twinBase = m.invoke(twin);
+            Object expected = sampleValue(m, wireBase, twinBase);
+            if (expected == null) {
+                failures.add(m.getName() + ": no generic wire sample for return type "
+                    + m.getReturnType().getSimpleName());
+                continue;
+            }
+            ConfigKey row = ConfigKey.forKey(keyName(m));
+            if (row == null) {
+                failures.add(m.getName() + ": keyName " + keyName(m) + " has no ConfigKey row");
+                continue;
+            }
+            Settings wire = Settings.wrap(new TestShortestPathConfig());
+            wire.applyOverrides(Map.of(keyName(m), wireForm(expected)));
+            Object wireValue = wire.get(row);
+            Method setter;
+            try {
+                setter = PluginSettings.class.getDeclaredMethod(setterName(m.getName()),
+                    m.getReturnType());
+            } catch (NoSuchMethodException e) {
+                failures.add(m.getName() + ": twin setter " + setterName(m.getName())
+                    + "(" + m.getReturnType().getSimpleName() + ") missing");
+                continue;
+            }
+            setter.invoke(twin, expected);
+            Object twinValue = m.invoke(twin);
+            if (!Objects.equals(wireValue, expected) || !Objects.equals(twinValue, expected)) {
+                failures.add(m.getName() + " (keyName=" + keyName(m) + "): wire="
+                    + wireValue + ", twin=" + twinValue + ", expected=" + expected);
+            }
+        }
+        // costQuetzalWhistle is a hidden key, so the loop above does not reach it: a
+        // payload for it sets the whistle's own differential cost, which the twin's
+        // setter must reproduce.
+        Settings whistleWire = Settings.wrap(new TestShortestPathConfig());
+        whistleWire.applyOverrides(Map.of("costQuetzalWhistle", 7));
+        PluginSettings whistleTwin = new PluginSettings();
+        whistleTwin.setCostQuetzalWhistle(7);
+        assertEquals("costQuetzalWhistle wire/twin divergence",
+            whistleTwin.costQuetzalWhistle(), whistleWire.num(ConfigKey.COST_QUETZAL_WHISTLE));
+        assertTrue("Wire-override vs twin-setter divergence (fix the seam): " + failures,
+            failures.isEmpty());
+    }
+
+    /**
+     * A non-default sample of the getter's return type equal to neither
+     * side's base — a sample matching a base makes that side's write a
+     * no-op and its half of the parity check vacuous. {@code null} when
+     * no distinguishing sample exists (the caller records a failure).
+     */
+    private static Object sampleValue(Method m, Object wireBase, Object twinBase) {
+        Class<?> type = m.getReturnType();
+        if (type == boolean.class) {
+            boolean flipped = !(Boolean) wireBase;
+            return flipped == (Boolean) twinBase ? null : flipped;
+        }
+        if (type == int.class) {
+            for (int candidate : new int[]{7, 13, 3}) {
+                if (!Integer.valueOf(candidate).equals(wireBase)
+                        && !Integer.valueOf(candidate).equals(twinBase)) {
+                    return candidate;
+                }
+            }
+            return null;
+        }
+        if (type.isEnum()) {
+            for (Object constant : type.getEnumConstants()) {
+                if (!constant.equals(wireBase) && !constant.equals(twinBase)) {
+                    return constant;
+                }
+            }
+        }
+        return null;
+    }
+
+    /**
+     * The payload shape {@link Settings#applyOverrides} coerces for a typed
+     * sample: exact-type for booleans/ints/colours, the {@code type} string
+     * ({@code toString}) for the string-parsed enum coercions.
+     */
+    private static Object wireForm(Object sample) {
+        if (sample instanceof Enum) {
+            return sample.toString();
+        }
+        return sample;
     }
 }

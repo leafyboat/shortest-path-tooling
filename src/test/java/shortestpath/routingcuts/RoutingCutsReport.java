@@ -5,26 +5,26 @@ import java.nio.file.Files;
 import java.nio.file.Paths;
 import java.util.Map;
 import java.util.Set;
-import shortestpath.Destination;
 import shortestpath.ShortestPathPlugin;
 import shortestpath.pathfinder.CollisionMap;
 import shortestpath.pathfinder.SplitFlagMap;
-import shortestpath.pathfinder.exact.RoutingCuts;
-import shortestpath.pathfinder.exact.RoutingStaticBuilder;
+import shortestpath.pathfinder.astar.RoutingCuts;
+import shortestpath.pathfinder.astar.RoutingStaticBuilder;
+import shortestpath.transport.ResourceLoader;
 import shortestpath.transport.Transport;
-import shortestpath.transport.TransportLoader;
 
 /**
  * Reports how well a cut file fits the plugin's current collision map: how many cuts no longer
- * apply, the resulting component sizes, and how long the exact routing data takes to build.
- * Arguments: {@code [CUTS]}; defaults to the plugin's packaged {@code routing-cuts.bin}.
+ * apply, the resulting component sizes, and how long the A* routing data takes to build.
+ * Arguments: {@code CUTS}, the path of the cut file; there is no classpath default, since the
+ * plugin's resources may not include it and a missing file would silently report zero cuts.
  */
 public final class RoutingCutsReport
 {
 	public static void main(String[] args) throws Exception
 	{
-		RoutingCuts cuts = args.length > 0 ? RoutingCuts.read(Files.readAllBytes(Paths.get(args[0])))
-			: RoutingCuts.loadFromResources();
+		if (args.length != 1) throw new IllegalArgumentException("usage: RoutingCutsReport CUTS");
+		RoutingCuts cuts = RoutingCuts.read(Files.readAllBytes(Paths.get(args[0])));
 		byte[] collisionZip;
 		try (InputStream stream = ShortestPathPlugin.class.getResourceAsStream("/collision-map.zip"))
 		{
@@ -32,8 +32,8 @@ public final class RoutingCutsReport
 			collisionZip = stream.readAllBytes();
 		}
 		CollisionMap collision = new CollisionMap(SplitFlagMap.fromResources());
-		Map<Integer, Set<Transport>> transports = TransportLoader.loadAllFromResources();
-		Set<Integer> banks = Destination.loadAllFromResources().get("bank");
+		Map<Integer, Set<Transport>> transports = ResourceLoader.transports();
+		Set<Integer> banks = ResourceLoader.destinations().get("bank");
 		RoutingStaticBuilder.Diagnostics diagnostics = RoutingStaticBuilder.build(collision, transports,
 			banks == null ? Set.of() : banks, cuts.pairs()).diagnostics;
 

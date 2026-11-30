@@ -1,6 +1,6 @@
 # shortest-path-tooling
 
-Developer dashboards and OSRS cache dumpers for the [shortest-path](https://github.com/Skretzo/shortest-path) RuneLite plugin.
+Developer dashboards, shared headless routing and OSRS cache dumpers for the [shortest-path](https://github.com/Skretzo/shortest-path) RuneLite plugin.
 
 This repo carries `shortest-path` as a git submodule and uses a Gradle [composite build](https://docs.gradle.org/current/userguide/composite_builds.html) to consume the plugin's sources — so the dashboard and cache-dumper code never pollutes plugin PRs.
 
@@ -37,6 +37,32 @@ The published dashboard is also available on GitHub Pages:
 
 `https://skretzo.github.io/shortest-path/`
 
+## Shared headless routing
+
+The `:routing` Java library exposes the profiles, plugin settings and account-backed pathfinder
+configuration used by the dashboard, benchmarks and route CLI. A headless service can use the same
+code through a Gradle composite build:
+
+```groovy
+includeBuild('shortest-path-tooling') {
+    dependencySubstitution {
+        substitute module('tooling:routing') using project(':routing')
+    }
+}
+```
+
+The consumer declares `implementation 'tooling:routing'`. The library exposes `:accounts`, the
+pinned plugin and the RuneLite client dependency needed for headless execution. Compile an account
+with `CompiledAccount.of(account, settings)`; this captures its state on the calling thread, so run
+its pathfinder on that same thread. The runtime library uses plugin main sources only. Corpus JSON
+loading, scenario runners and reporting remain test-only tooling.
+
+Run `./gradlew :routing:test` to check the shared profiles and account setup.
+
+Account unlocks with `Unlock.Kind.SETTING` declare facts the game does not report, such as a stored
+canoe axe. `CompiledAccount` applies them to plugin settings; `AccountCompiler` only writes game
+variables. Canonical benchmark accounts retain their existing reported unlocks and settings.
+
 ## Using a separate shortest-path checkout
 
 Developers working on the plugin and tooling side by side can point the tooling
@@ -56,46 +82,80 @@ The default remains the `./shortest-path` Git submodule.
 
 | Task | Description |
 |------|-------------|
-| `./gradlew dashboard` | Build the pathfinder dashboard from the default routes dataset |
-| `./gradlew dashboard -PdashboardDataset=/dashboard/clue_locations_full.csv` | Build dashboard from a specific dataset |
-| `./gradlew captureExpectedLengths` | Write actual path lengths back into the source CSV as `expected_length` |
+| `./gradlew dashboard` | Build the pathfinder dashboard from the default `routes` suite and the `sailing-routes` suite |
+| `./gradlew dashboard -PdashboardSuite=clue-locations-full` | Build dashboard from a specific scenario suite (only that one) |
+| `./gradlew pagesSite` | Build every bundle of the site the plugin publishes to GitHub Pages (the plugin's Dashboard Pages workflow runs it; change the published bundles in `gradle/dashboards.gradle`) |
+| `./gradlew sailingDashboard` | Build only the sailing routes, with the experimental sailing search drawn next to the normal path (needs a plugin checkout with the sailing search) |
+| `./gradlew captureExpectedLengths -PdashboardSuite=routes` | Write actual path lengths into the suite's `scenarios/src/main/resources/scenarios/expected-lengths/<suite>.json` |
+| `./gradlew sailingBenchmark` | Time the experimental sailing search against the existing search on routes at sea (needs a plugin checkout with the sailing search) |
 | `./gradlew bankTileDump -PbankTileCacheDir=<dir> -PbankTileXteaPath=<keys.json>` | Dump bank-object placements from an OSRS cache to TSV |
 | `./gradlew sailingAmenityVarbitDump -PsailingAmenityCacheDir=<dir> -PsailingAmenityXteaPath=<keys.json>` | Dump Sailing island amenity varbits from an OSRS cache |
-| `./gradlew routingCuts -PkahipNodeSeparator=<path>` | Generate the exact pathfinder's `routing-cuts.bin` with KaHIP (see below) |
-| `./gradlew routingCutsReport` | Report how many committed cuts still apply to the current collision map |
-| `./gradlew benchmarkCanonical --args="..."` | Run a resolved benchmark manifest (used by shortest-path-benchmarks) |
+| `./gradlew routingCuts -PkahipNodeSeparator=<path>` | Generate the A* pathfinder's `routing-cuts.bin` with KaHIP; the cuts are an offline input in the plugin's `src/test/resources` (see below) |
+| `./gradlew routingCutsReport` | Report how many cuts still apply to the current collision map (`-ProutingCutsFile=<path>`, default: the plugin's committed cuts) |
+| `./gradlew routingComponents` | Regenerate the plugin's `routing-components.bin` from its collision map and cuts (see below) |
+| `./gradlew routingStaticDigest` | Print a SHA-256 over every field of the plugin's A* routing data; pass `-PshortestPathDir` to compare checkouts |
+| `./gradlew benchmark --args="..."` | Run a benchmark manifest's scenarios (used by collisionlab/osrs-benchmarks) |
 | `./gradlew route -ProuteArgs="..."` | Query one canonical route and print its selected path |
+| `./gradlew pathDump -PwalkTier=smoke -PpathDumpOutput=<file>` | Dump the walking paths, click points and kept steps of every canonical scenario in a tier (`smoke`, `standard` or `full`) as JSON lines; pass `-PshortestPathDir` to dump another plugin checkout |
 
-The route query uses the same canonical account compiler and adapter as
-`benchmarkCanonical`. Pass the corpus checkout with `--corpus`; add
-`--algorithm exact`, `--json` or `--counters` as needed. Routes can be given by
+The route query uses the same profiles and runner as `benchmark`. PROFILE is any
+profile (`early`/`mid`/`end`/`maxed` or a dashboard preset such as `UNIT_TEST`), and
+`-ProuteSuite=SUITE -ProuteScenario="NAME"` runs one scenario of any suite
+(`-ProuteArgs=--list` lists them). It reads the routes in this checkout's `corpus/`; add
+`--algorithm astar`, `--json` or `--counters` as needed. Routes can be given by
 corpus ID (`--route ID --profile PROFILE`) or by coordinates:
 
 ```bash
 ./gradlew \
-  -ProuteArgs='--corpus ../shortest-path-corpus maxed 2411 4434 0 2995 3114 0 --json' \
+  -ProuteArgs='maxed 2411 4434 0 2995 3114 0 --json' \
   route
 ```
 
-## Exact routing cuts
+### Comparing two plugin checkouts
 
-The plugin's exact pathfinder derives its routing data from `collision-map.zip`
-at runtime, using a small list of separator cut edges (`routing-cuts.bin`) to
-split large walking areas. `routingCuts` regenerates that file with KaHIP's
-`node_separator`, using the plugin's own walking graph:
+Dump the walks of each checkout with `pathDump` (same tier, `-PshortestPathDir` set to the old
+and then the new tree) and classify them with `scripts/walk_diff.py OLD NEW`: every (route,
+account) is strict (identical), equivalent (same cost, length, transports and leg starts, only
+interior tiles, click points or leg end tiles that still serve the next action differ) or
+divergent; the script exits 1 on any divergent walk and 2 on unusable input (`--summary PATH`
+writes a JSON summary, `--list` names every non-strict scenario). It also counts zigzags on both
+sides (two diagonal moves turning 90 degrees, a dogleg the game does not walk) with the role of
+the middle tile (click, kept step or interior), and marks a rise as `MORE THAN OLD`; equal cost
+alone cannot show that a walk is the one the game takes.
+`scripts/sailing_benchmark_compare.py OLD NEW` compares two `sailingBenchmark` JSON files and exits
+0 only when every sailing search is identical, path hashes included (timings are ignored).
+
+## A* routing components and cuts
+
+The plugin's A* pathfinder ships `routing-components.bin`, a routing component
+for every collision-walkable tile, derived from `collision-map.zip` and a small
+list of separator cut edges (`routing-cuts.bin`) that splits large walking
+areas. The cuts are an offline input in the plugin's `src/test/resources`.
+`routingCuts` regenerates them with KaHIP's `node_separator`, using the
+plugin's own walking graph:
 
 ```bash
 ./gradlew routingCuts \
   -PshortestPathDir=../shortest-path \
   -PkahipNodeSeparator=$(command -v node_separator) \
-  -ProutingCutsOutput=../shortest-path/src/main/resources/routing-cuts.bin
+  -ProutingCutsOutput=../shortest-path/src/test/resources/routing-cuts.bin
+```
+
+`routingComponents` then derives the layer from the collision map and the cuts:
+
+```bash
+./gradlew routingComponents \
+  -PshortestPathDir=../shortest-path \
+  -ProutingCutsFile=../shortest-path/src/test/resources/routing-cuts.bin \
+  -ProutingComponentsOutput=../shortest-path/src/main/resources/routing-components.bin
 ```
 
 KaHIP is not a Gradle dependency. Use `nix-shell -p kahip` or build KaHIP with
 CMake (`-DNOMPI=On`) and pass the binary path. The plugin's weekly
-`ExtractCollisionMap` workflow runs this task after dumping a new collision map
-and commits both files together. Stale cuts only slow preparation down; they
-never make exact routes wrong.
+`ExtractCollisionMap` workflow runs both tasks after dumping a new collision
+map and commits all three files together, and the plugin's
+`RoutingComponentsFreshnessTest` fails when the layer is stale. Stale cuts only
+slow preparation down; they never make exact routes wrong.
 
 ## Maintenance
 
@@ -105,48 +165,46 @@ never make exact routes wrong.
 dumpers, and verification tiers in one entry point. See
 [docs/maintenance.md](docs/maintenance.md) for the runbook.
 
+The sailing tools in `src/sailing/java` are only compiled when the plugin checkout (`-PshortestPathDir`) has
+the experimental sailing search.
+
 ## Dashboard options
 
 All options are passed via `-P`:
 
 | Option | Default | Description |
 |--------|---------|-------------|
-| `dashboardDataset` | `/dashboard/routes.csv` | Path to the CSV dataset (resolved from test resources) |
-| `dashboardBundle` | derived from filename | Bundle name in the output site |
-| `dashboardTitle` | derived from filename | Title shown in the UI |
+| `dashboardSuite` | `routes` | Scenario suite to run (`./gradlew -q scenarioIndex` lists them; see [docs/scenarios.md](docs/scenarios.md)) |
+| `dashboardFilter` | *(empty)* | Run only scenarios whose name or category contains it |
+| `dashboardDataset` | *(empty)* | A route JSON file (the canonical route format, run with `ALL`) to run instead of a suite |
+| `dashboardBundle` | derived from the suite name | Bundle name in the output site |
+| `dashboardTitle` | derived from the suite name | Title shown in the UI |
 | `dashboardSubtitle` | *(empty)* | Subtitle shown in the UI |
 | `dashboardProfile` | `true` | Whether to enable the profiler |
 
 For the datasets and when to use each, see [docs/dashboard-design.md](docs/dashboard-design.md).
 
-## Canonical corpus benchmark
+## Benchmarks
 
-The canonical corpus (routes and account profiles) lives in the
-[shortest-path-corpus](https://github.com/osrs-pathfinding/shortest-path-corpus)
-repository. The commands that use it take the checkout as an explicit `--corpus`
-argument. Tests that use it read `-PcorpusDir` (default
-`../shortest-path-corpus`); nothing else needs it.
-
-`benchmarkCanonical` is the integration point for the
-[shortest-path-benchmarks](https://github.com/osrs-pathfinding/shortest-path-benchmarks)
-harness. It runs exactly the route/profile/repetition cases of a resolved
-manifest in one JVM, for the legacy or exact backend:
+`benchmark` is the integration point for
+[collisionlab/osrs-benchmarks](https://github.com/collisionlab/osrs-benchmarks), which runs it nightly
+over every scenario of every suite and records the results. It runs the scenarios a manifest names
+(by suite and scenario name, with repetitions and optional warm-up scenarios) in one JVM, for the
+legacy or A* backend:
 
 ```bash
-./gradlew benchmarkCanonical \
-  --args="--manifest /path/to/resolved-experiment.json \
-          --corpus ../shortest-path-corpus \
-          --output build/benchmarks/java-adapter.json"
+./gradlew benchmark --args="--manifest manifest.json --output build/benchmarks/result.json"
 ```
 
-The output is one protocol-v1 JSON envelope with execution metadata, the Java
-VM identity, dependency Git identities, the synthetic benchmark clock, and v2
-observations. Expected reachability comes from each route's curated
-`negativeProfiles`; there is no expected cost.
+Each scenario runs exactly as the route CLI and the dashboard run it, through `ScenarioRunner`, and
+is judged by its own expectations (`Observation.check()`: reachability, then the exact or minimum
+length); see [docs/scenarios.md](docs/scenarios.md). The manifest format is documented on
+`BenchmarkMain.loadPlan`. The scenarios, routes and accounts all come from this checkout, so the
+tooling and plugin commits in the result's execution metadata identify everything a case ran with.
 
-Accounts are compiled from the corpus profiles into a plugin configuration
-(`CanonicalAccountCompiler`). The rune pouch is flattened into carried
-inventory, and selected POH mounted items and nexus portals are passed through.
+CI runs a light benchmark through it (`python3 scripts/benchmark_smoke.py`: three scenarios on each
+backend, checked the way osrs-benchmarks reads them). If you change its arguments, manifest format
+or output, update osrs-benchmarks to match.
 
 ## Keeping up with the plugin
 
@@ -185,7 +243,3 @@ python3 scripts/rebuild_bank_tsv.py
 
 - [`shortest-path`](https://github.com/Skretzo/shortest-path) — the plugin
   itself (carried here as the `shortest-path/` submodule).
-- [`shortest-path-corpus`](https://github.com/osrs-pathfinding/shortest-path-corpus)
-  — implementation-neutral benchmark corpus: canonical routes, account
-  profiles, and reachability expectations shared across pathfinding
-  implementations.

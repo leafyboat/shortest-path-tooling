@@ -409,19 +409,19 @@ public class CollisionMapDumper
 							{
 								if (orientation == ORIENTATION_WEST) // wall on west
 								{
-									flagMap.set(X - 1, Y, Z, FlagMap.FLAG_WEST, tile);
+									flagMap.setBoundary(X - 1, Y, Z, FlagMap.FLAG_WEST, tile);
 								}
 								else if (orientation == ORIENTATION_NORTH) // wall on north
 								{
-									flagMap.set(X, Y, Z, FlagMap.FLAG_NORTH, tile);
+									flagMap.setBoundary(X, Y, Z, FlagMap.FLAG_NORTH, tile);
 								}
 								else if (orientation == ORIENTATION_EAST) // wall on east
 								{
-									flagMap.set(X, Y, Z, FlagMap.FLAG_EAST, tile);
+									flagMap.setBoundary(X, Y, Z, FlagMap.FLAG_EAST, tile);
 								}
 								else if (orientation == ORIENTATION_SOUTH) // wall on south
 								{
-									flagMap.set(X, Y - 1, Z, FlagMap.FLAG_SOUTH, tile);
+									flagMap.setBoundary(X, Y - 1, Z, FlagMap.FLAG_SOUTH, tile);
 								}
 							}
 
@@ -437,19 +437,19 @@ public class CollisionMapDumper
 							{
 								if (orientation == ORIENTATION_SOUTH)
 								{
-									flagMap.set(X - 1, Y, Z, FlagMap.FLAG_WEST, tile);
+									flagMap.setBoundary(X - 1, Y, Z, FlagMap.FLAG_WEST, tile);
 								}
 								else if (orientation == ORIENTATION_WEST)
 								{
-									flagMap.set(X, Y, Z, FlagMap.FLAG_NORTH, tile);
+									flagMap.setBoundary(X, Y, Z, FlagMap.FLAG_NORTH, tile);
 								}
 								else if (orientation == ORIENTATION_NORTH)
 								{
-									flagMap.set(X, Y, Z, FlagMap.FLAG_EAST, tile);
+									flagMap.setBoundary(X, Y, Z, FlagMap.FLAG_EAST, tile);
 								}
 								else if (orientation == ORIENTATION_EAST)
 								{
-									flagMap.set(X, Y - 1, Z, FlagMap.FLAG_SOUTH, tile);
+									flagMap.setBoundary(X, Y - 1, Z, FlagMap.FLAG_SOUTH, tile);
 								}
 							}
 						}
@@ -466,17 +466,17 @@ public class CollisionMapDumper
 
 							if (orientation != ORIENTATION_WEST && orientation != ORIENTATION_EAST) // diagonal wall pointing north-east
 							{
-								flagMap.set(X, Y, Z, FlagMap.FLAG_NORTH, tile);
-								flagMap.set(X, Y, Z, FlagMap.FLAG_EAST, tile);
-								flagMap.set(X, Y - 1, Z, FlagMap.FLAG_NORTH, tile);
-								flagMap.set(X - 1, Y, Z, FlagMap.FLAG_EAST, tile);
+								flagMap.setBoundary(X, Y, Z, FlagMap.FLAG_NORTH, tile);
+								flagMap.setBoundary(X, Y, Z, FlagMap.FLAG_EAST, tile);
+								flagMap.setBoundary(X, Y - 1, Z, FlagMap.FLAG_NORTH, tile);
+								flagMap.setBoundary(X - 1, Y, Z, FlagMap.FLAG_EAST, tile);
 							}
 							else // diagonal wall pointing north-west
 							{
-								flagMap.set(X, Y, Z, FlagMap.FLAG_NORTH, tile);
-								flagMap.set(X, Y, Z, FlagMap.FLAG_WEST, tile);
-								flagMap.set(X, Y - 1, Z, FlagMap.FLAG_NORTH, tile);
-								flagMap.set(X - 1, Y, Z, FlagMap.FLAG_WEST, tile);
+								flagMap.setBoundary(X, Y, Z, FlagMap.FLAG_NORTH, tile);
+								flagMap.setBoundary(X, Y, Z, FlagMap.FLAG_WEST, tile);
+								flagMap.setBoundary(X, Y - 1, Z, FlagMap.FLAG_NORTH, tile);
+								flagMap.setBoundary(X - 1, Y, Z, FlagMap.FLAG_WEST, tile);
 							}
 						}
 
@@ -524,6 +524,11 @@ public class CollisionMapDumper
 
 					// Nomove
 					int floorType = region.getTileSetting(floorZ, localX, localY);
+					// Tile-level blocking (water, roof walls, missing floor)
+					// marks the tile impassable rather than a directional
+					// boundary, so it must not set the boundary flags -- void
+					// tiles occur at high plane indices in most regions and
+					// would inflate the bitset past the point of trimming.
 					if (floorType == TILE_SETTING_BLOCKED || // water, rooftop wall
 						floorType == TILE_SETTING_BRIDGE_WALL || // bridge wall
 						floorType == TILE_SETTING_HOUSE_ROOF || // house wall/roof
@@ -583,16 +588,26 @@ public class CollisionMapDumper
 		{3284, 2844, 2844}
 	};
 
-	private static final Set<Long> BLOCKED_TILES = blockedTiles(CRANDOR_SEALED_TILES);
+	// Elder Guards block ordinary walking; dialogue transports model passage.
+	private static final int[][] KING_AWOWOGEI_ENTRANCES = new int[][]
+	{
+		{2762, 2799, 2799},
+		{2759, 2802, 2802}
+	};
 
-	private static Set<Long> blockedTiles(int[][] rows)
+	private static final Set<Long> BLOCKED_TILES = blockedTiles(CRANDOR_SEALED_TILES, KING_AWOWOGEI_ENTRANCES);
+
+	private static Set<Long> blockedTiles(int[][]... groups)
 	{
 		Set<Long> tiles = new HashSet<>();
-		for (int[] row : rows)
+		for (int[][] rows : groups)
 		{
-			for (int x = row[1]; x <= row[2]; x++)
+			for (int[] row : rows)
 			{
-				tiles.add(((long) x << 32) | (row[0] & 0xffffffffL));
+				for (int x = row[1]; x <= row[2]; x++)
+				{
+					tiles.add(((long) x << 32) | (row[0] & 0xffffffffL));
+				}
 			}
 		}
 		return tiles;
@@ -637,13 +652,23 @@ public class CollisionMapDumper
 		private static final int PLANE_COUNT = 4;
 
 		/**
-		 * Number of possible flags: 0 = north/south, 1 = east/west
+		 * Number of possible flags per tile: 0 = north/south edge open for
+		 * movement, 1 = east/west edge open, 2 = north/south edge is a
+		 * structural boundary, 3 = east/west edge is a structural boundary.
+		 * The boundary flags are written alongside the movement flags by
+		 * every wall and door write, so consumers can tell a real wall edge
+		 * from an edge that is merely blocked by an object's footprint or
+		 * by a tile-level floor/seal block.
 		 */
-		private static final int FLAG_COUNT = 2;
+		private static final int FLAG_COUNT = 4;
 		public static final int FLAG_NORTH = 0;
 		public static final int FLAG_SOUTH = 0;
 		public static final int FLAG_EAST = 1;
 		public static final int FLAG_WEST = 1;
+		public static final int FLAG_WALL_NORTH = 2;
+		public static final int FLAG_WALL_SOUTH = 2;
+		public static final int FLAG_WALL_EAST = 3;
+		public static final int FLAG_WALL_WEST = 3;
 
 		public final BitSet flags;
 		private final int minX;
@@ -667,7 +692,13 @@ public class CollisionMapDumper
 			width = (maxX - minX + 1);
 			height = (maxY - minY + 1);
 			flags = new BitSet(width * height * PLANE_COUNT * FLAG_COUNT);
-			flags.set(0, flags.size(), value);
+			// Only the movement flags take the default value; the boundary
+			// flags must stay unset until an actual boundary write.
+			for (int i = 0; i < flags.size(); i += FLAG_COUNT)
+			{
+				flags.set(i, value);
+				flags.set(i + 1, value);
+			}
 		}
 
 		public byte[] toBytes()
@@ -681,6 +712,19 @@ public class CollisionMapDumper
 			{
 				flags.set(index(x, y, z, flag), value);
 			}
+		}
+
+		/**
+		 * Writes a structural boundary edge: the movement flag records
+		 * whether the edge can be crossed (doors still write it open),
+		 * while the paired boundary flag marks that a wall or door sits on
+		 * it. Only wall-object writes should use this; tile-level floor and
+		 * seal blocks describe impassable tiles, not edges.
+		 */
+		public void setBoundary(int x, int y, int z, int flag, boolean value)
+		{
+			set(x, y, z, flag, value);
+			set(x, y, z, flag + FLAG_WALL_NORTH, true);
 		}
 
 		private boolean isValidIndex(int x, int y, int z, int flag)
@@ -715,9 +759,20 @@ public class CollisionMapDumper
 		BURGH_DE_ROTT_GATE_12817(12817),
 		BURGH_DE_ROTT_LOW_FENCE_12776(12776),
 
+		// The non-blocking diagonal tent opening (interactType=0) is otherwise
+		// treated as a solid wall, sealing off the Burthorpe clue boxes.
+		BURTHORPE_TENT_OPENING_3673(3673, FlagMap.TILE_DEFAULT, 2887, 3539, 0),
+
+		// These Lassar Undercity doors cannot be crossed by ordinary walking.
+		LASSAR_UNDERCITY_DOOR_48266(48266, 2669, 6433, 0),
+		LASSAR_UNDERCITY_DOOR_48267(48267, 2669, 6432, 0),
+
 		CELL_DOOR_9562(9562),
 
-		COOKING_GUILD_DOOR_10045(10045),
+		// The guild's bank room door (10045 at 3144 3452) is an ordinary door: anyone inside the
+		// guild can use the bank, so only the front door (24958, gated by its transport rows) needs
+		// the exclusion. The bank room door's only other placement keeps it.
+		COOKING_GUILD_DOOR_10045(10045, 3848, 4924, 0),
 		COOKING_GUILD_DOOR_24958(24958),
 
 		CRAFTING_GUILD_DOOR_14910(14910),
@@ -849,6 +904,10 @@ public class CollisionMapDumper
 		TAI_BWO_WANNAI_MEDIUM_FENCE_9028(9028),
 		TAI_BWO_WANNAI_VILLAGE_FENCE_9029(9029),
 
+		// Quest-gated lever and urn-riddle doors; passage is modelled by transports.
+		SCABARAS_LEVER_DOOR_43961(43961, 3405, 9248, 0),
+		SCABARAS_URN_RIDDLE_DOOR_43962(43962, 3389, 9248, 0),
+
 		TAVERLEY_DUNGEON_PRISON_DOOR_2143(2143),
 		TAVERLEY_DUNGEON_PRISON_DOOR_2144(2144),
 		TAVERLEY_DUNGEON_DUSTY_KEY_DOOR_2623(2623),
@@ -890,6 +949,12 @@ public class CollisionMapDumper
 		YANILLE_GRAPPLE_WALL_17048(17058),
 		YANILLE_MAGIC_GUILD_DOOR_1732(1732),
 		YANILLE_MAGIC_GUILD_DOOR_1733(1733),
+
+		// Market entrances require a diamond; model passage with transports.
+		ZANARIS_MARKET_DOOR_12045(12045, 2469, 4438, 0),
+		ZANARIS_MARKET_DOOR_12047(12047, 2469, 4437, 0),
+		ZANARIS_MARKET_SOUTH_DOOR_12045(12045, 2466, 4434, 0),
+		ZANARIS_MARKET_SOUTH_DOOR_12047(12047, 2465, 4434, 0),
 
 		ZANARIS_SHED_DOOR_2406(2406),
 		;

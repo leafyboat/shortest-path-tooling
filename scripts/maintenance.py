@@ -29,8 +29,10 @@ Subcommands:
     probes         run every season-discovery cache dumper in
                    sequence; ``--names-file`` adds the name-driven scans
     verify         run the compatibility gate: compileTestJava ->
-                   submodule test -> dashboard sweep over every
-                   committed scenario CSV -> collision-map edge-diff
+                   submodule test -> one consolidated dashboard sweep
+                   over every committed scenario suite (``--fast``
+                   narrows it to the canonical suite's smoke tier) ->
+                   collision-map edge-diff
     validate       run the data-validation checks — deterministic hard
                    gate plus advisory drift/season tiers
 """
@@ -832,6 +834,28 @@ def do_collision_map_local(args: argparse.Namespace) -> int:
         else new_zip
     shutil.move(str(output_dir / "collision-map.zip"), str(target))
 
+    # The upstream ExtractCollisionMap workflow regenerates
+    # routing-cuts.bin in the same commit — the cuts embed a
+    # fingerprint of collision-map.zip, so landing the map without
+    # the cuts leaves a stale, fingerprint-mismatched artifact.
+    # Compare-only diverts the zip into build/, so the generator
+    # (which reads the map from the plugin classpath) cannot see it;
+    # cuts are skipped there by design.
+    if not compare_only:
+        cuts_rc = regenerate_routing_cuts(args, build)
+        if cuts_rc != 0:
+            return cuts_rc
+        # Once the plugin ships the precomputed routing component
+        # layer it is derived from the map and the committed cuts, so
+        # it is regenerated here too — also when --skip-cuts kept the
+        # old cuts — and all artifacts land in one commit.
+        cuts_path, components_path = routing_artifact_paths()
+        if components_path is not None:
+            components_rc = regenerate_routing_components(
+                cuts_path, components_path)
+            if components_rc != 0:
+                return components_rc
+
     if baseline is not None and baseline.exists():
         diff = run([sys.executable,
                     str(REPO / "scripts" / "compare_collision_maps.py"),
@@ -864,6 +888,85 @@ def do_collision_map_local(args: argparse.Namespace) -> int:
             print("no previous collision-map.zip to diff against — "
                   "commit on your origin (fork) feature branch and "
                   "open a PR upstream")
+    return 0
+
+
+def routing_artifact_paths() -> "tuple[Path, Path | None]":
+    """Return (cuts_path, components_path) for the plugin's layout.
+
+    A plugin that ships routing-components.bin keeps the cuts in
+    src/test/resources (an offline input); the older layout keeps them
+    in src/main/resources and has no component layer (None). The new
+    layout is recognised by anything that exists only in it — the
+    committed layer, the layer writer or the moved cuts — so a missing
+    cuts file does not make the checkout look like the old layout."""
+    main_resources = SUBMODULE / "src" / "main" / "resources"
+    test_resources = SUBMODULE / "src" / "test" / "resources"
+    components = main_resources / "routing-components.bin"
+    writer = (SUBMODULE / "src" / "test" / "java" / "shortestpath" /
+              "pathfinder" / "astar" / "ComponentLayerWriter.java")
+    test_cuts = test_resources / "routing-cuts.bin"
+    if components.is_file() or writer.is_file() or test_cuts.is_file():
+        return (test_cuts, components)
+    return (main_resources / "routing-cuts.bin", None)
+
+
+def regenerate_routing_cuts(args: argparse.Namespace, build: Path) -> int:
+    """Regenerate routing-cuts.bin for the freshly written collision
+    map, mirroring the ExtractCollisionMap workflow's KaHIP step."""
+    cuts_out, components_out = routing_artifact_paths()
+    if getattr(args, "skip_cuts", False):
+        print("warning: --skip-cuts left a stale routing-cuts.bin "
+              "(fingerprint no longer matches collision-map.zip)",
+              file=sys.stderr)
+        if components_out is not None:
+            print("routing-components.bin is regenerated from the "
+                  "committed cuts", file=sys.stderr)
+        return 0
+    separator = getattr(args, "kahip_node_separator", None) \
+        or "node_separator"
+    if shutil.which(separator) is None and not Path(separator).is_file():
+        print("routing-cuts.bin must be regenerated with the map, but "
+              "no KaHIP node_separator was found. Install KaHIP, pass "
+              "--kahip-node-separator=<path>, or --skip-cuts.",
+              file=sys.stderr)
+        return 1
+    proc = run([str(REPO / "gradlew"), "routingCuts",
+                f"-PkahipNodeSeparator={separator}",
+                f"-ProutingCutsOutput={cuts_out}"],
+               cwd=REPO, timeout=RUNELITE_BUILD_TIMEOUT_SECONDS)
+    if proc.returncode != 0:
+        print("routingCuts failed:", file=sys.stderr)
+        tail = _stderr_tail(proc)
+        if tail:
+            print(tail, file=sys.stderr)
+        return 1
+    print(f"routing-cuts.bin regenerated -> {cuts_out}")
+    return 0
+
+
+def regenerate_routing_components(cuts_path: Path,
+                                  components_path: Path) -> int:
+    """Regenerate routing-components.bin from the plugin's collision
+    map and the given cuts, mirroring the ExtractCollisionMap
+    workflow's component step."""
+    if not cuts_path.is_file():
+        print(f"routing-cuts.bin not found at {cuts_path}: the "
+              "component layer is derived from it. Regenerate the "
+              "cuts (drop --skip-cuts) or restore the file.",
+              file=sys.stderr)
+        return 1
+    proc = run([str(REPO / "gradlew"), "routingComponents",
+                f"-ProutingCutsFile={cuts_path}",
+                f"-ProutingComponentsOutput={components_path}"],
+               cwd=REPO, timeout=RUNELITE_BUILD_TIMEOUT_SECONDS)
+    if proc.returncode != 0:
+        print("routingComponents failed:", file=sys.stderr)
+        tail = _stderr_tail(proc)
+        if tail:
+            print(tail, file=sys.stderr)
+        return 1
+    print(f"routing-components.bin regenerated -> {components_path}")
     return 0
 
 
@@ -900,8 +1003,23 @@ def scan_report(path: Path) -> List[str]:
     runs = data.get("runs")
     if runs is not None and not isinstance(runs, list):
         return [f"unexpected report shape: {path}"]
+    # An empty or absent runs list can never read as green — a suite
+    # that crashed before producing records, or a selection that
+    # matched no scenarios, would otherwise pass the tier vacuously.
+    if not runs:
+        return [f"empty report: {path}"]
     failures = []
-    for r in runs or []:
+    # A report that declares how many scenarios it expected must carry
+    # that many run records — totalRuns counts only what exists, so a
+    # dropped slot would otherwise read as full coverage.
+    summary = data.get("summary")
+    if isinstance(summary, dict):
+        expected = summary.get("expectedRuns")
+        if type(expected) is int and expected != len(runs):
+            failures.append(
+                f"{len(runs)} run record(s) for {expected} expected "
+                f"in {path}")
+    for r in runs:
         if not isinstance(r, dict):
             failures.append(f"malformed run record in {path}")
             continue
@@ -918,20 +1036,22 @@ def scan_report(path: Path) -> List[str]:
 
 
 def dashboard_datasets() -> List[str]:
-    """Committed dashboard scenario CSV basenames, sorted.
+    """Every dashboard scenario suite name, sorted.
 
-    The sweep enumerates ``git ls-files`` — never the filesystem — so
-    gitignored scratch state (``debug.csv``) can never leak into the
-    gate, and newly committed datasets are picked up automatically.
+    Suites are defined in Java (``shortestpath.scenarios.Suites``);
+    ``./gradlew -q scenarioIndex`` prints them as JSON.  A failed or
+    unparseable listing returns no suites, which the sweep reports as a
+    broken gate.
     """
-    proc = run(["git", "ls-files", "src/test/resources/dashboard/"],
-               cwd=REPO, timeout=GIT_TIMEOUT_SECONDS)
-    # Only *.csv files are datasets — a committed README/.gitignore
-    # under dashboard/ must not become a phantom bundle.
-    return sorted(
-        Path(line).name
-        for line in (proc.stdout or "").splitlines()
-        if line.strip().endswith(".csv"))
+    proc = run(["./gradlew", "-q", "scenarioIndex"], cwd=REPO,
+               timeout=GRADLE_TIMEOUT_SECONDS)
+    if proc.returncode != 0:
+        return []
+    try:
+        index = json.loads((proc.stdout or "").strip().splitlines()[-1])
+    except (ValueError, IndexError):
+        return []
+    return sorted(index) if isinstance(index, dict) else []
 
 
 _SCENARIO_PROGRESS = re.compile(r"^\s*\[\s*(\d+)\s*/\s*(\d+)\]")
@@ -969,8 +1089,8 @@ def _scenario_progress_hook(desc: str):
 
 
 def do_verify(args: argparse.Namespace) -> int:
-    """Four-tier compatibility gate: compile -> submodule test ->
-    dashboard sweep -> collision edge-diff.
+    """Four-tier compatibility gate: compile -> submodule test +
+    harness dep-lint -> dashboard sweep -> collision edge-diff.
 
     Every tier runs even when an earlier one fails — the maintainer
     wants the whole picture, not just the first red.  The compile and
@@ -1001,42 +1121,99 @@ def do_verify(args: argparse.Namespace) -> int:
 
     if not args.skip_lint:
         t0 = timed_tier("lint")
+        failures = []
         # The whole submodule test task — strictly more coverage than
-        # *LintTest alone.
+        # *LintTest alone, and it carries all three boundary lints
+        # (RequirementPackageBoundaryTest, AStarPackageDependencyTest,
+        # PluginDependencyRuleTest) — every seam rule lives inside the
+        # plugin repo so it fails for contributors working there
+        # directly, not only through this harness.
         proc = run(["./gradlew", "-p", "shortest-path", "test"],
                    cwd=REPO, timeout=GRADLE_TIMEOUT_SECONDS, stream=True)
-        tiers["lint"] = ([] if proc.returncode == 0 else [
-            f"submodule test exited {proc.returncode}"])
+        if proc.returncode != 0:
+            failures.append(
+                f"submodule test exited {proc.returncode}")
+        # The dependency-rule lint rides the submodule blob above, but
+        # the tier also names it in its own --tests filter so a renamed
+        # or removed lint class fails the gate rather than silently
+        # thinning coverage.  Gradle exits nonzero with "No tests found
+        # for given includes" when a filter matches nothing, so the
+        # gate can never pass on an empty selection.
+        proc = run(["./gradlew", "-p", "shortest-path", "test",
+                    "--tests", "shortestpath.PluginDependencyRuleTest"],
+                   cwd=REPO, timeout=GRADLE_TIMEOUT_SECONDS, stream=True)
+        if proc.returncode != 0:
+            failures.append(
+                "dep-lint shortestpath.PluginDependencyRuleTest "
+                f"exited {proc.returncode}")
+        tiers["lint"] = failures
         tier_done("lint", t0)
 
     if not args.skip_dashboard:
         t0 = timed_tier("dashboard")
         failures = []
-        datasets = dashboard_datasets()
-        if not datasets:
-            # An empty sweep is a broken gate, not a green one.
-            failures.append(
-                "no committed dashboard datasets found via "
-                "git ls-files")
-        for idx, csv in enumerate(datasets, 1):
+        if args.fast:
+            # --fast narrows only this tier to the canonical suite's
+            # smoke tag — a quick signal that still cannot pass
+            # vacuously: scan_report rejects a missing, malformed, or
+            # empty report.  The tier suffix joins the stem the way
+            # dashboards.gradle's sourceStem appends _<tier> before
+            # the slug fold.
             argv = ["./gradlew", "dashboard",
-                    f"-PdashboardDataset=/dashboard/{csv}",
+                    "-PdashboardSuite=canonical",
+                    "-PdashboardTier=smoke",
                     "-PdashboardProfile=false"]
-            # Belt-and-braces over the slug auto-tagging — a renamed
-            # dataset would otherwise lose its overlay silently.
-            if csv.startswith("seasonal_"):
-                argv.append("-PdashboardSeasonal=true")
-            if csv.startswith("f2p_"):
-                argv.append("-PdashboardF2p=true")
-            slug = Path(csv).stem.lower().replace("_", "-")
-            print(f"--- dataset {idx}/{len(datasets)}: {csv}",
-                  flush=True)
-            hook = _scenario_progress_hook(slug)
-            run(argv, cwd=REPO, timeout=GRADLE_TIMEOUT_SECONDS,
-                stream=True, on_line=hook)
+            stems = ["canonical_smoke"]
+        else:
+            datasets = dashboard_datasets()
+            if not datasets:
+                # An empty sweep is a broken gate, not a green one.
+                failures.append(
+                    "no dashboard suites listed by "
+                    "./gradlew scenarioIndex")
+                argv = None
+                stems = []
+            else:
+                # One JVM runs every suite and publishes each bundle
+                # incrementally; the per-suite seasonal/f2p overlays
+                # now derive from each suite's slug on the Java side,
+                # so the consolidated argv carries no per-suite flags.
+                argv = ["./gradlew", "dashboard",
+                        "-PdashboardSuite=all",
+                        "-PdashboardProfile=false"]
+                stems = datasets
+        if argv is not None:
+            # Every report the scan below consults must come from this
+            # sweep: a crashed all-run otherwise leaves a previous run's
+            # bundles under the same slugs, which would scan green.
+            # Delete each stem's bundle before the sweep republishes it —
+            # a suite whose turn never comes then fails closed on a
+            # missing report.
+            bundles_dir = (REPO / "build" / "reports" /
+                           "pathfinder-dashboard" / "bundles")
+            for stem in stems:
+                slug = stem.lower().replace("_", "-")
+                shutil.rmtree(bundles_dir / slug, ignore_errors=True)
+            hook = _scenario_progress_hook(
+                stems[0] if args.fast else "all")
+            proc = run(argv, cwd=REPO, timeout=GRADLE_TIMEOUT_SECONDS,
+                       stream=True, on_line=hook)
             hook.close()
-            # profile=false makes the bundle name equal the slug —
+            # ignoreFailures turns scenario failures into report
+            # records, so a nonzero exit can only be infrastructure
+            # failure — test-class compilation, task misconfiguration,
+            # or worker JVM death.  Fail the tier on it; the report
+            # scan alone cannot see a JVM that died outright.
+            if proc.returncode != 0:
+                failures.append(
+                    f"dashboard sweep exited {proc.returncode}")
+        # Each suite's report.json is scanned individually, so a bundle
+        # that is missing, malformed, or empty still fails the tier
+        # attributed by slug.
+        for stem in stems:
+            # profile=false keeps the bundle name equal to the slug —
             # the same derivation dashboards.gradle applies.
+            slug = stem.lower().replace("_", "-")
             report = (REPO / "build" / "reports" / "pathfinder-dashboard" /
                       "bundles" / slug / "report.json")
             failures.extend(scan_report(report))
@@ -1131,10 +1308,10 @@ def cmd_verify(args: argparse.Namespace) -> int:
 VALIDATE_HARD_CHECKS: Tuple[Tuple[str, str], ...] = (
     ("tsv-structure", "leaf"), ("collision-zip", "leaf"),
     ("walkability", "leaf"), ("bbox", "leaf"), ("regions", "leaf"),
-    ("scenario-csv", "leaf"), ("region-override", "leaf"),
+    ("region-override", "leaf"),
     ("freshness", "internal"))
 VALIDATE_ADVISORY_CHECKS: Tuple[Tuple[str, str], ...] = (
-    ("destinations", "leaf"), ("scenario-var-gating", "leaf"),
+    ("destinations", "leaf"),
     ("drift", "drift"), ("season", "season"))
 
 CACHES_JSON_URL = "https://archive.openrs2.org/caches.json"
@@ -1466,6 +1643,17 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--compare-only", action="store_true",
         help="With --local: regenerate into build/ and diff against "
              "the current artifact without touching the submodule")
+    cm.add_argument(
+        "--kahip-node-separator", metavar="PATH", default=None,
+        help="With --local: path to KaHIP's node_separator binary for "
+             "the routing-cuts.bin regeneration (default: find on PATH)")
+    cm.add_argument(
+        "--skip-cuts", action="store_true",
+        help="With --local: do not regenerate routing-cuts.bin "
+             "(leaves a stale artifact — the zip fingerprint inside "
+             "it no longer matches); routing-components.bin, when the "
+             "plugin ships one, is still regenerated from the "
+             "committed cuts")
 
     rg = sub.add_parser(
         "regions",
@@ -1513,15 +1701,23 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     vf = sub.add_parser(
         "verify",
-        help="Run the compatibility gate: compile -> submodule test "
-             "-> dashboard sweep over committed scenario CSVs -> "
+        help="Run the compatibility gate: compile -> submodule test + "
+             "harness dependency-rule lint -> one consolidated "
+             "dashboard sweep over committed scenario suites -> "
              "collision-map edge-diff")
+    vf.add_argument(
+        "--fast", action="store_true",
+        help="Narrow the dashboard tier to the canonical suite's "
+             "smoke tier — a quick non-vacuous signal for the dev "
+             "loop. Composes with --skip-*: 'verify --fast "
+             "--skip-lint --skip-diff' is the smallest meaningful "
+             "gate; the full sweep stays the merge/release gate")
     vf.add_argument(
         "--skip-compile", action="store_true",
         help="Omit the compileTestJava tier")
     vf.add_argument(
         "--skip-lint", action="store_true",
-        help="Omit the submodule test tier")
+        help="Omit the submodule test + dependency-rule lint tier")
     vf.add_argument(
         "--skip-dashboard", action="store_true",
         help="Omit the dashboard sweep tier")
@@ -1557,9 +1753,6 @@ def main(argv: Optional[List[str]] = None) -> int:
         "--skip-regions", action="store_true",
         help="Omit the generated leagues/regions.tsv consistency check")
     vd.add_argument(
-        "--skip-scenario-csv", action="store_true",
-        help="Omit the dashboard scenario CSV lint check")
-    vd.add_argument(
         "--skip-region-override", action="store_true",
         help="Omit the transport Region override enum check")
     vd.add_argument(
@@ -1569,9 +1762,6 @@ def main(argv: Optional[List[str]] = None) -> int:
     vd.add_argument(
         "--skip-destinations", action="store_true",
         help="Omit the advisory destination-walkability check")
-    vd.add_argument(
-        "--skip-scenario-var-gating", action="store_true",
-        help="Omit the advisory scenario var-stub gating check")
     vd.add_argument(
         "--drift", action="store_true",
         help="Run the cache-backed transport-anchor drift detector "

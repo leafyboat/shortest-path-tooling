@@ -1,5 +1,9 @@
 rootProject.name = 'shortest-path-tooling'
 
+include 'accounts'
+include 'routing'
+include 'scenarios'
+
 def shortestPathDir = providers.gradleProperty('shortestPathDir')
         .orElse('shortest-path')
         .get()
